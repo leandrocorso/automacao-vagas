@@ -8,3 +8,4 @@ vagas.db-wal
 vagas.db-shm
 .env
 *.log
+debug-coleta.png
