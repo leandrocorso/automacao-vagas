@@ -13,3 +13,4 @@ vagas.db-shm
 .env
 *.log
 debug-coleta.png
+busca-perfil.json

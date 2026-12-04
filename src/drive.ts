@@ -18,6 +18,9 @@ export const TOKEN_PATH = path.resolve(
 export const DRIVE_BASE_PATH =
   process.env.GOOGLE_DRIVE_BASE_PATH?.trim() || "Curriculo e vagas/vagas";
 
+export const DRIVE_PERFIL_PATH =
+  process.env.GOOGLE_DRIVE_PERFIL_PATH?.trim() || "Currículo e vagas";
+
 interface CredenciaisOAuth {
   clientId: string;
   clientSecret: string;
@@ -404,4 +407,184 @@ export async function baixarCurriculoDaVagaDoDrive(
     nomeArquivoDrive: arqCurriculo.name ?? "curriculo.pdf",
     pastaUrl,
   };
+}
+
+async function buscarSubpastaExistente(
+  drive: drive_v3.Drive,
+  parentId: string,
+  nomePasta: string
+): Promise<{ id: string; webViewLink: string } | null> {
+  const pastas: drive_v3.Schema$File[] = [];
+  let pageToken: string | undefined;
+
+  do {
+    const res = await drive.files.list({
+      q: `'${parentId}' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false`,
+      fields: "nextPageToken, files(id, name, webViewLink)",
+      pageSize: 200,
+      pageToken,
+    });
+    pastas.push(...(res.data.files ?? []));
+    pageToken = res.data.nextPageToken ?? undefined;
+  } while (pageToken);
+
+  const alvoLower = nomePasta.toLowerCase();
+  const alvoSemAcento = removerAcentos(nomePasta).toLowerCase();
+
+  const existente =
+    pastas.find((p) => (p.name ?? "").toLowerCase() === alvoLower) ??
+    pastas.find(
+      (p) => removerAcentos(p.name ?? "").toLowerCase() === alvoSemAcento
+    );
+
+  if (!existente?.id) return null;
+
+  return {
+    id: existente.id,
+    webViewLink:
+      existente.webViewLink ??
+      `https://drive.google.com/drive/folders/${existente.id}`,
+  };
+}
+
+async function resolverHierarquiaPastasExistente(
+  drive: drive_v3.Drive,
+  segmentos: string[]
+): Promise<{ id: string; webViewLink: string }> {
+  let atualId = "root";
+  let atualUrl = "https://drive.google.com/drive/my-drive";
+
+  for (const seg of segmentos) {
+    const limpo = seg.trim();
+    if (!limpo) continue;
+    const pasta = await buscarSubpastaExistente(drive, atualId, limpo);
+    if (!pasta) {
+      throw new Error(
+        `Pasta "${limpo}" não encontrada no Google Drive ao resolver o caminho "${segmentos.join("/")}".`
+      );
+    }
+    atualId = pasta.id;
+    atualUrl = pasta.webViewLink;
+  }
+
+  return { id: atualId, webViewLink: atualUrl };
+}
+
+export interface ArquivoPerfilDrive {
+  id: string;
+  nome: string;
+  caminhoRelativo: string;
+  modifiedTime: string;
+  mimeType?: string;
+  size?: string;
+}
+
+export interface ArquivoPerfilDriveComConteudo extends ArquivoPerfilDrive {
+  conteudo: string;
+}
+
+export async function listarArquivosPerfilDrive(
+  caminhoDrive = DRIVE_PERFIL_PATH
+): Promise<{ pastaUrl: string; arquivos: ArquivoPerfilDrive[] }> {
+  const drive = obterClienteDriveAutenticado();
+  const segmentos = caminhoDrive
+    .split("/")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const { id: pastaRaizId, webViewLink: pastaUrl } =
+    await resolverHierarquiaPastasExistente(drive, segmentos);
+
+  const arquivos: ArquivoPerfilDrive[] = [];
+
+  async function percorrer(
+    pastaId: string,
+    prefixoRelativo: string,
+    profundidade: number
+  ): Promise<void> {
+    let pageToken: string | undefined;
+
+    do {
+      const res = await drive.files.list({
+        q: `'${pastaId}' in parents and trashed = false`,
+        fields: "nextPageToken, files(id, name, mimeType, modifiedTime, size)",
+        pageSize: 200,
+        pageToken,
+      });
+
+      for (const item of res.data.files ?? []) {
+        const nome = item.name?.trim();
+        if (!item.id || !nome) continue;
+
+        const caminhoRelativo = prefixoRelativo
+          ? `${prefixoRelativo}/${nome}`
+          : nome;
+
+        if (item.mimeType === "application/vnd.google-apps.folder") {
+          if (
+            profundidade === 0 &&
+            removerAcentos(nome).trim().toLowerCase() === "vagas"
+          ) {
+            continue;
+          }
+          await percorrer(item.id, caminhoRelativo, profundidade + 1);
+          continue;
+        }
+
+        if (/\.(md|txt)$/i.test(nome)) {
+          arquivos.push({
+            id: item.id,
+            nome,
+            caminhoRelativo,
+            modifiedTime: item.modifiedTime ?? "",
+            mimeType: item.mimeType ?? undefined,
+            size: item.size ?? undefined,
+          });
+        }
+      }
+
+      pageToken = res.data.nextPageToken ?? undefined;
+    } while (pageToken);
+  }
+
+  await percorrer(pastaRaizId, "", 0);
+  arquivos.sort((a, b) => a.caminhoRelativo.localeCompare(b.caminhoRelativo));
+
+  return { pastaUrl, arquivos };
+}
+
+export async function baixarArquivosPerfilDrive(
+  arquivos: ArquivoPerfilDrive[]
+): Promise<ArquivoPerfilDriveComConteudo[]> {
+  const drive = obterClienteDriveAutenticado();
+  const resultado: ArquivoPerfilDriveComConteudo[] = [];
+
+  for (const arq of arquivos) {
+    const ehGoogleDocsEditor = Boolean(
+      arq.mimeType?.startsWith("application/vnd.google-apps.")
+    );
+    const res = ehGoogleDocsEditor
+      ? await drive.files.export(
+          { fileId: arq.id, mimeType: "text/plain" },
+          { responseType: "arraybuffer" }
+        )
+      : await drive.files.get(
+          { fileId: arq.id, alt: "media" },
+          { responseType: "arraybuffer" }
+        );
+    const raw = res.data as unknown;
+    const conteudo =
+      typeof raw === "string"
+        ? raw
+        : Buffer.isBuffer(raw)
+        ? raw.toString("utf-8")
+        : Buffer.from(raw as ArrayBuffer).toString("utf-8");
+
+    resultado.push({
+      ...arq,
+      conteudo,
+    });
+  }
+
+  return resultado;
 }

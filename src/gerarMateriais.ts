@@ -8,17 +8,22 @@ import {
   atualizarStatusVaga,
   buscarVagaPorIdentificador,
   listarVagasAnalisadas,
+  listarVagasAnalisadasPorNotaMinima,
+  listarVagasProntasSemDrivePorNotaMinima,
   salvarDriveUrlVaga,
   VagaRow,
 } from "./db.js";
 import { carregarBasePerfil } from "./perfil.js";
 import {
+  aguardar,
   gerarJsonEstruturado,
   MODELO_FALLBACK,
   MODELO_GEMINI,
   obterClienteGemini,
 } from "./gemini.js";
 import { enviarPacoteVagaParaDrive } from "./drive.js";
+
+const PAUSA_ENTRE_VAGAS_MS = 1200;
 
 export interface PacoteCandidatura {
   curriculo_md: string;
@@ -157,37 +162,99 @@ async function gerarPdfAts(markdown: string, caminhoPdf: string): Promise<void> 
   }
 }
 
+const ERRO_NOTA_MINIMA_INVALIDA =
+  "Valor inválido para --nota-minima. Informe um número entre 0 e 10 (ex.: --nota-minima=7).";
+
+function parsearNotaMinima(raw: string): number | null {
+  const normalizado = raw.trim().replace(",", ".");
+  if (!normalizado) return null;
+  const valor = Number(normalizado);
+  if (!Number.isFinite(valor) || valor < 0 || valor > 10) {
+    return null;
+  }
+  return valor;
+}
+
 function extrairArgumentosCli(argv: string[]): {
   identificador: string | null;
   modo: "auto" | "id" | "linkedin_id";
+  notaMinima: number | null;
   apenasDrive: boolean;
+  erro?: string;
 } {
   const args = argv.slice(2);
-  const apenasDrive = args.includes("--apenas-drive");
+  let apenasDrive = false;
+  let identificador: string | null = null;
+  let modo: "auto" | "id" | "linkedin_id" = "auto";
+  let notaMinima: number | null = null;
+  let erro: string | undefined;
 
-  for (const arg of args) {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+
+    if (arg === "--apenas-drive") {
+      apenasDrive = true;
+      continue;
+    }
+
     if (arg.startsWith("--id=")) {
-      return {
-        identificador: arg.slice("--id=".length).trim(),
-        modo: "id",
-        apenasDrive,
-      };
+      identificador = arg.slice("--id=".length).trim();
+      modo = "id";
+      continue;
     }
+
     if (arg.startsWith("--vaga=")) {
-      return {
-        identificador: arg.slice("--vaga=".length).trim(),
-        modo: "linkedin_id",
-        apenasDrive,
-      };
+      identificador = arg.slice("--vaga=".length).trim();
+      modo = "linkedin_id";
+      continue;
+    }
+
+    if (arg.startsWith("--nota-minima=")) {
+      const parsed = parsearNotaMinima(arg.slice("--nota-minima=".length));
+      if (parsed === null) {
+        erro = ERRO_NOTA_MINIMA_INVALIDA;
+      } else {
+        notaMinima = parsed;
+      }
+      continue;
+    }
+
+    if (arg === "--nota-minima") {
+      const proximo = args[i + 1];
+      const parsed =
+        proximo && !proximo.startsWith("-") ? parsearNotaMinima(proximo) : null;
+      if (parsed === null) {
+        erro = ERRO_NOTA_MINIMA_INVALIDA;
+      } else {
+        notaMinima = parsed;
+        i++;
+      }
+      continue;
+    }
+
+    if (!arg.startsWith("-") && !identificador) {
+      identificador = arg.trim();
+      modo = "auto";
     }
   }
 
-  const posicional = args.find((arg) => !arg.startsWith("-"));
-  if (posicional) {
-    return { identificador: posicional.trim(), modo: "auto", apenasDrive };
+  if (!identificador && notaMinima === null && !erro) {
+    const envNota = process.env.npm_config_nota_minima?.trim();
+    if (envNota && envNota !== "true") {
+      const parsed = parsearNotaMinima(envNota);
+      if (parsed === null) {
+        erro = ERRO_NOTA_MINIMA_INVALIDA;
+      } else {
+        notaMinima = parsed;
+      }
+    }
   }
 
-  return { identificador: null, modo: "auto", apenasDrive };
+  if (!erro && identificador && notaMinima !== null) {
+    erro = "Use um identificador de vaga OU --nota-minima=<NOTA>, não ambos.";
+  }
+
+  return { identificador, modo, notaMinima, apenasDrive, erro };
 }
 
 function exibirAjudaComVagasDisponiveis(): void {
@@ -195,8 +262,11 @@ function exibirAjudaComVagasDisponiveis(): void {
     "Uso:\n" +
       "  npm run gerar -- <ID_OU_LINKEDIN_ID>\n" +
       "  npm run gerar -- <ID_OU_LINKEDIN_ID> --apenas-drive   (envia pacote local já gerado ao Drive)\n" +
+      "  npm run gerar -- --nota-minima=7                     (gera em lote para vagas ANALISADA com nota >= 7)\n" +
+      "  npm run gerar -- --nota-minima=7 --apenas-drive      (envia ao Drive pacotes prontos com nota >= 7)\n" +
       "  npx tsx src/gerarMateriais.ts --id=<ID_BANCO>\n" +
-      "  npx tsx src/gerarMateriais.ts --vaga=<LINKEDIN_ID>\n"
+      "  npx tsx src/gerarMateriais.ts --vaga=<LINKEDIN_ID>\n" +
+      "  npx tsx src/gerarMateriais.ts --nota-minima=<NOTA>\n"
   );
 
   const analisadas = listarVagasAnalisadas().slice(0, 10);
@@ -352,23 +422,95 @@ Gere o pacote completo de candidatura seguindo rigorosamente as instruções do 
   return pastaSaida;
 }
 
-if (require.main === module) {
-  const { identificador, modo, apenasDrive } = extrairArgumentosCli(
-    process.argv
+export async function gerarMateriaisEmLote(
+  notaMinima: number,
+  apenasDrive = false
+): Promise<void> {
+  const vagas = apenasDrive
+    ? listarVagasProntasSemDrivePorNotaMinima(notaMinima)
+    : listarVagasAnalisadasPorNotaMinima(notaMinima);
+
+  if (vagas.length === 0) {
+    console.log(
+      `Nenhuma vaga ${
+        apenasDrive ? "pronta sem envio ao Drive" : "analisada pendente"
+      } com nota >= ${notaMinima.toFixed(1)}.`
+    );
+    return;
+  }
+
+  if (!apenasDrive) {
+    obterClienteGemini();
+  }
+
+  console.log(
+    `Iniciando geração em lote para ${vagas.length} vaga(s) com nota >= ${notaMinima.toFixed(1)}...`
   );
 
-  if (!identificador) {
-    exibirAjudaComVagasDisponiveis();
+  let sucessos = 0;
+  let falhas = 0;
+
+  for (let i = 0; i < vagas.length; i++) {
+    const vaga = vagas[i];
+    const prefixo = `[${i + 1}/${vagas.length}]`;
+    console.log(
+      `\n${prefixo} Nota ${(vaga.nota ?? 0).toFixed(1)} | #${vaga.id} "${vaga.titulo}" @ ${vaga.empresa}`
+    );
+
+    try {
+      await gerarMaterialParaVaga(String(vaga.id), "id", apenasDrive);
+      sucessos++;
+    } catch (err) {
+      falhas++;
+      console.error(
+        `${prefixo} Erro ao processar vaga #${vaga.id} (${vaga.titulo}):`,
+        err instanceof Error ? err.message : err
+      );
+    }
+
+    if (!apenasDrive && i < vagas.length - 1) {
+      await aguardar(PAUSA_ENTRE_VAGAS_MS);
+    }
+  }
+
+  console.log(
+    `\nGeração em lote finalizada! ${sucessos}/${vagas.length} vaga(s) processadas.`
+  );
+
+  if (falhas > 0) {
+    process.exitCode = 1;
+  }
+}
+
+if (require.main === module) {
+  const { identificador, modo, notaMinima, apenasDrive, erro } =
+    extrairArgumentosCli(process.argv);
+
+  if (erro) {
+    console.error(erro);
     process.exit(1);
   }
 
-  gerarMaterialParaVaga(identificador, modo, apenasDrive).catch(
-    (err: unknown) => {
+  if (notaMinima !== null) {
+    gerarMateriaisEmLote(notaMinima, apenasDrive).catch((err: unknown) => {
       console.error(
-        "Erro ao gerar/enviar material:",
+        "Erro ao gerar/enviar materiais em lote:",
         err instanceof Error ? err.message : err
       );
       process.exit(1);
-    }
-  );
+    });
+  } else if (!identificador) {
+    exibirAjudaComVagasDisponiveis();
+    process.exit(1);
+  } else {
+    gerarMaterialParaVaga(identificador, modo, apenasDrive).catch(
+      (err: unknown) => {
+        console.error(
+          "Erro ao gerar/enviar material:",
+          err instanceof Error ? err.message : err
+        );
+        process.exit(1);
+      }
+    );
+  }
 }

@@ -1,4 +1,5 @@
 import Database from "better-sqlite3";
+import crypto from "node:crypto";
 import path from "node:path";
 
 const DB_PATH = path.resolve(process.cwd(), "vagas.db");
@@ -162,6 +163,23 @@ const stmtListarAnalisadas = db.prepare<[], VagaRow>(
   "SELECT * FROM vagas WHERE nota IS NOT NULL ORDER BY nota DESC, id ASC"
 );
 
+const stmtListarAnalisadasPorNotaMinima = db.prepare<[number], VagaRow>(`
+  SELECT * FROM vagas
+  WHERE status = 'ANALISADA'
+    AND nota IS NOT NULL
+    AND nota >= ?
+  ORDER BY nota DESC, id ASC
+`);
+
+const stmtListarProntasSemDrivePorNotaMinima = db.prepare<[number], VagaRow>(`
+  SELECT * FROM vagas
+  WHERE status = 'PRONTA'
+    AND (drive_url IS NULL OR drive_url = '')
+    AND nota IS NOT NULL
+    AND nota >= ?
+  ORDER BY nota DESC, id ASC
+`);
+
 export function vagaExistePorLinkedinId(linkedinId: string): boolean {
   return Boolean(stmtExiste.get(linkedinId));
 }
@@ -246,4 +264,62 @@ export function registrarResultadoAplicacao(
 
 export function listarVagasAnalisadas(): VagaRow[] {
   return stmtListarAnalisadas.all();
+}
+
+export function listarVagasAnalisadasPorNotaMinima(
+  notaMinima: number
+): VagaRow[] {
+  return stmtListarAnalisadasPorNotaMinima.all(notaMinima);
+}
+
+export function listarVagasProntasSemDrivePorNotaMinima(
+  notaMinima: number
+): VagaRow[] {
+  return stmtListarProntasSemDrivePorNotaMinima.all(notaMinima);
+}
+
+export interface VagaHistoricoBusca {
+  id: number;
+  titulo: string;
+  empresa: string;
+  nota: number;
+  easy_apply: number;
+  status: StatusVaga;
+  analise_texto: string | null;
+}
+
+export interface ResumoHistoricoBusca {
+  totalAnalisadas: number;
+  vagasBoas: VagaHistoricoBusca[];
+  vagasRuins: VagaHistoricoBusca[];
+  assinaturaHistorico: string;
+}
+
+const stmtHistoricoBusca = db.prepare<[], VagaHistoricoBusca>(`
+  SELECT id, titulo, empresa, nota, easy_apply, status, analise_texto
+  FROM vagas
+  WHERE nota IS NOT NULL
+  ORDER BY nota DESC, id DESC
+`);
+
+export function obterResumoHistoricoBusca(): ResumoHistoricoBusca {
+  const rows = stmtHistoricoBusca.all();
+
+  const vagasBoas = rows.filter((r) => r.nota >= 7).slice(0, 25);
+  const vagasRuins = rows
+    .filter((r) => r.nota <= 5.5)
+    .sort((a, b) => a.nota - b.nota || b.id - a.id)
+    .slice(0, 30);
+
+  const assinaturaHistorico = crypto
+    .createHash("sha256")
+    .update(rows.map((r) => `${r.id}:${r.nota}`).join("|"))
+    .digest("hex");
+
+  return {
+    totalAnalisadas: rows.length,
+    vagasBoas,
+    vagasRuins,
+    assinaturaHistorico,
+  };
 }

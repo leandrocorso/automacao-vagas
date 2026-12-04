@@ -2,6 +2,11 @@ import "dotenv/config";
 import { chromium, Locator, Page } from "playwright";
 import path from "node:path";
 import { inserirVaga, vagaExistePorLinkedinId } from "./db.js";
+import {
+  carregarConfiguracaoBuscaLocal,
+  encontrarTermoBloqueado,
+  pontuarTituloPositivo,
+} from "./otimizarBusca.js";
 
 const BROWSER_DATA_DIR = path.resolve(process.cwd(), "browser-data");
 const DEBUG_SCREENSHOT_PATH = path.resolve(process.cwd(), "debug-coleta.png");
@@ -337,8 +342,17 @@ async function extrairIdDoCard(card: Locator): Promise<string | null> {
   return null;
 }
 
-function construirUrlPaginada(baseUrl: string, offset: number): string {
+function construirUrlPaginada(
+  baseUrl: string,
+  offset: number,
+  keywords?: string
+): string {
   const url = new URL(baseUrl);
+  if (keywords) {
+    url.searchParams.set("keywords", keywords);
+    url.searchParams.delete("currentJobId");
+    url.searchParams.delete("referralSearchId");
+  }
   if (offset > 0) {
     url.searchParams.set("start", String(offset));
   } else {
@@ -355,8 +369,32 @@ async function coletarVagas(): Promise<void> {
     );
   }
 
+  const semOtimizacao = process.argv.slice(2).includes("--sem-otimizacao");
+  const configBusca = semOtimizacao ? null : carregarConfiguracaoBuscaLocal();
+
+  const buscas: Array<{ nome: string; keywords?: string }> =
+    configBusca && configBusca.queries.length > 0
+      ? configBusca.queries.map((q) => ({
+          nome: q.nome,
+          keywords: q.keywords,
+        }))
+      : [{ nome: "Busca padrão (.env)" }];
+
+  const termosBloqueados = configBusca?.termos_bloqueados_titulo ?? [];
+  const termosPositivos = configBusca?.termos_positivos_titulo ?? [];
+
+  if (configBusca && configBusca.queries.length > 0) {
+    console.log(
+      `Configuração otimizada carregada (${buscas.length} frentes de busca, ${termosBloqueados.length} termos bloqueados no título).`
+    );
+  } else {
+    console.log(
+      "Usando busca padrão do .env (dica: rode 'npm run otimizar-busca' para gerar queries otimizadas a partir do Google Drive)."
+    );
+  }
+
   console.log(
-    `Iniciando coleta de vagas (meta: ${META_VAGAS_NOVAS} vagas novas, limite: ${MAX_PAGINAS} páginas)...`
+    `Iniciando coleta de vagas (meta: ${META_VAGAS_NOVAS} vagas novas, frentes: ${buscas.length})...`
   );
 
   const context = await chromium.launchPersistentContext(BROWSER_DATA_DIR, {
@@ -369,175 +407,265 @@ async function coletarVagas(): Promise<void> {
   });
 
   let novasSalvas = 0;
+  let totalDescartadasPreFiltro = 0;
   const idsVistosNestaExecucao = new Set<string>();
 
   try {
     const page = context.pages()[0] ?? (await context.newPage());
 
     for (
-      let paginaIdx = 0;
-      paginaIdx < MAX_PAGINAS && novasSalvas < META_VAGAS_NOVAS;
-      paginaIdx++
+      let buscaIdx = 0;
+      buscaIdx < buscas.length && novasSalvas < META_VAGAS_NOVAS;
+      buscaIdx++
     ) {
-      const offset = paginaIdx * 25;
-      const urlPagina = construirUrlPaginada(searchUrl, offset);
-      console.log(`\n[Página ${paginaIdx + 1}/${MAX_PAGINAS}] Acessando: ${urlPagina}`);
-
-      await page.goto(urlPagina, { waitUntil: "domcontentloaded" });
-
-      const cards = page.locator(SELETOR_CARDS);
-      const encontrouPresenca = await cards
-        .first()
-        .waitFor({ state: "attached", timeout: 12000 })
-        .then(() => true)
-        .catch(() => false);
-
-      if (encontrouPresenca) {
-        await rolarListaDeVagas(page);
-      }
-
-      const totalCards = await cards.count();
-
-      if (totalCards === 0) {
-        const urlFinal = page.url();
-        console.log("Nenhum card de vaga encontrado nesta página. Encerrando coleta.");
-        console.log(`URL atual: ${urlFinal}`);
-        await page.screenshot({ path: DEBUG_SCREENSHOT_PATH, fullPage: true });
-        console.log(`Screenshot salvo em: ${DEBUG_SCREENSHOT_PATH}`);
-        if (
-          urlFinal.includes("/login") ||
-          urlFinal.includes("/authwall") ||
-          urlFinal.includes("/checkpoint")
-        ) {
-          console.warn(
-            "Aviso: a página indica bloqueio/login/checkpoint. Verifique o debug-coleta.png ou rode 'npm run login'."
-          );
-        }
-        break;
-      }
-
-      console.log(
-        `Encontrados ${totalCards} elementos candidatos na página ${paginaIdx + 1}.`
+      const busca = buscas[buscaIdx];
+      const queriesRestantes = buscas.length - buscaIdx;
+      const metaEstaBusca = Math.ceil(
+        (META_VAGAS_NOVAS - novasSalvas) / queriesRestantes
       );
+      const maxPaginasEstaBusca = buscas.length > 1 ? 4 : MAX_PAGINAS;
+      let salvasNestaBusca = 0;
+      let sessaoBloqueada = false;
 
-      // Extrai todos os IDs candidatos da página de busca antes de navegar para /jobs/view/<id>/
-      const filaDaPagina: Array<{ linkedinId: string; tituloCard: string }> = [];
-      let novosIdsNaPagina = 0;
+      if (buscas.length > 1) {
+        console.log(
+          `\n=== Frente ${buscaIdx + 1}/${buscas.length}: ${busca.nome} (meta parcial: ${metaEstaBusca}) ===`
+        );
+      }
 
-      for (let i = 0; i < totalCards; i++) {
-        const card = cards.nth(i);
-        const linkedinId = await extrairIdDoCard(card);
-        if (!linkedinId) continue;
-
-        if (idsVistosNestaExecucao.has(linkedinId)) continue;
-        idsVistosNestaExecucao.add(linkedinId);
-        novosIdsNaPagina++;
-
-        if (vagaExistePorLinkedinId(linkedinId)) {
-          console.log(`  - [${linkedinId}] Já existe no banco, pulando.`);
-          continue;
-        }
-
-        const linkTitulo = card
-          .locator("a.job-card-container__link, a.job-card-list__title--link, a")
-          .first();
-        const tituloCard = limparTextoUnico(
-          (await linkTitulo.count()) > 0
-            ? await linkTitulo.innerText().catch(() => "")
-            : await card.innerText().catch(() => "")
+      for (
+        let paginaIdx = 0;
+        paginaIdx < maxPaginasEstaBusca &&
+        salvasNestaBusca < metaEstaBusca &&
+        novasSalvas < META_VAGAS_NOVAS;
+        paginaIdx++
+      ) {
+        const offset = paginaIdx * 25;
+        const urlPagina = construirUrlPaginada(
+          searchUrl,
+          offset,
+          busca.keywords
+        );
+        console.log(
+          `\n[Página ${paginaIdx + 1}/${maxPaginasEstaBusca}] Acessando: ${urlPagina}`
         );
 
-        filaDaPagina.push({ linkedinId, tituloCard });
-      }
+        await page.goto(urlPagina, { waitUntil: "domcontentloaded" });
 
-      if (novosIdsNaPagina === 0) {
-        if (paginaIdx === 0) {
-          console.log(`URL atual: ${page.url()}`);
+        const cards = page.locator(SELETOR_CARDS);
+        const encontrouPresenca = await cards
+          .first()
+          .waitFor({ state: "attached", timeout: 12000 })
+          .then(() => true)
+          .catch(() => false);
+
+        if (encontrouPresenca) {
+          await rolarListaDeVagas(page);
+        }
+
+        const totalCards = await cards.count();
+
+        if (totalCards === 0) {
+          const urlFinal = page.url();
+          console.log(
+            "Nenhum card de vaga encontrado nesta página. Encerrando frente de busca."
+          );
+          console.log(`URL atual: ${urlFinal}`);
           await page.screenshot({ path: DEBUG_SCREENSHOT_PATH, fullPage: true });
           console.log(`Screenshot salvo em: ${DEBUG_SCREENSHOT_PATH}`);
+          if (
+            urlFinal.includes("/login") ||
+            urlFinal.includes("/authwall") ||
+            urlFinal.includes("/checkpoint")
+          ) {
+            console.warn(
+              "Aviso: a página indica bloqueio/login/checkpoint. Verifique o debug-coleta.png ou rode 'npm run login'."
+            );
+            sessaoBloqueada = true;
+          }
+          break;
         }
-        console.log("Nenhuma vaga inédita encontrada nesta página. Encerrando busca.");
-        break;
-      }
 
-      // Visita /jobs/view/<id>/ para cada vaga nova até atingir a meta
-      for (const item of filaDaPagina) {
-        if (novasSalvas >= META_VAGAS_NOVAS) break;
+        console.log(
+          `Encontrados ${totalCards} elementos candidatos na página ${paginaIdx + 1}.`
+        );
 
-        const { linkedinId, tituloCard } = item;
-        const urlCanonica = `https://www.linkedin.com/jobs/view/${linkedinId}/`;
+        // Extrai todos os IDs candidatos da página de busca antes de navegar para /jobs/view/<id>/
+        const filaDaPagina: Array<{ linkedinId: string; tituloCard: string }> =
+          [];
+        let novosIdsNaPagina = 0;
 
-        try {
-          await page.goto(urlCanonica, { waitUntil: "domcontentloaded" });
-          await page.waitForTimeout(1200);
+        for (let i = 0; i < totalCards; i++) {
+          const card = cards.nth(i);
+          const linkedinId = await extrairIdDoCard(card);
+          if (!linkedinId) continue;
 
-          const encerradaLoc = page
-            .locator("main")
-            .getByText(
-              /não aceita mais candidaturas|no longer accepting applications|candidaturas encerradas/i
-            )
+          if (idsVistosNestaExecucao.has(linkedinId)) continue;
+          idsVistosNestaExecucao.add(linkedinId);
+          novosIdsNaPagina++;
+
+          if (vagaExistePorLinkedinId(linkedinId)) {
+            console.log(`  - [${linkedinId}] Já existe no banco, pulando.`);
+            continue;
+          }
+
+          const linkTitulo = card
+            .locator("a.job-card-container__link, a.job-card-list__title--link, a")
             .first();
-          if (await encerradaLoc.isVisible().catch(() => false)) {
-            console.log(
-              `  - [${linkedinId}] Vaga encerrada ("Não aceita mais candidaturas"), ignorando.`
+          const tituloCard = limparTextoUnico(
+            (await linkTitulo.count()) > 0
+              ? await linkTitulo.innerText().catch(() => "")
+              : await card.innerText().catch(() => "")
+          );
+
+          if (tituloCard && termosBloqueados.length > 0) {
+            const termoBloqueado = encontrarTermoBloqueado(
+              tituloCard,
+              termosBloqueados
             );
-            continue;
+            if (termoBloqueado) {
+              totalDescartadasPreFiltro++;
+              console.log(
+                `  x [${linkedinId}] Pré-filtro descartou "${tituloCard}" (termo: "${termoBloqueado}")`
+              );
+              continue;
+            }
           }
 
-          const descricao = await extrairDescricaoDaPaginaVaga(page);
-          if (!descricao) {
-            console.warn(`  ! [${linkedinId}] Descrição vazia em ${urlCanonica}, ignorando.`);
-            continue;
+          filaDaPagina.push({ linkedinId, tituloCard });
+        }
+
+        if (novosIdsNaPagina === 0) {
+          if (paginaIdx === 0 && buscaIdx === 0) {
+            console.log(`URL atual: ${page.url()}`);
+            await page.screenshot({
+              path: DEBUG_SCREENSHOT_PATH,
+              fullPage: true,
+            });
+            console.log(`Screenshot salvo em: ${DEBUG_SCREENSHOT_PATH}`);
           }
+          console.log(
+            "Nenhuma vaga inédita encontrada nesta página. Encerrando frente de busca."
+          );
+          break;
+        }
 
-          const tituloPagina = await obterTextoPrimeiroSeletor(page, [
-            "main h1",
-            ".job-details-jobs-unified-top-card__job-title",
-            ".jobs-unified-top-card__job-title",
-            "h1",
-          ]);
-          const tituloDoc = (await page.title().catch(() => ""))
-            .replace(/\s*\|\s*LinkedIn.*$/i, "")
-            .trim();
-
-          const titulo =
-            tituloPagina || tituloCard || tituloDoc || "Título não identificado";
-
-          const empresa = await extrairEmpresaDaPaginaVaga(page);
-          const easyApply = await detectarEasyApply(page);
-
-          const inserida = inserirVaga({
-            linkedin_id: linkedinId,
-            url: urlCanonica,
-            titulo,
-            empresa,
-            descricao,
-            easy_apply: easyApply,
-          });
-
-          if (inserida) {
-            novasSalvas++;
-            console.log(
-              `  + [${novasSalvas}/${META_VAGAS_NOVAS}] Salva: "${titulo}" @ ${empresa} (${
-                easyApply ? "Easy Apply" : "Externa"
-              })`
-            );
-          }
-
-          await page.waitForTimeout(900 + Math.floor(Math.random() * 700));
-        } catch (errVaga) {
-          console.warn(
-            `  ! Erro ao capturar detalhes da vaga ${linkedinId}:`,
-            errVaga instanceof Error ? errVaga.message : errVaga
+        if (termosPositivos.length > 0 && filaDaPagina.length > 1) {
+          filaDaPagina.sort(
+            (a, b) =>
+              pontuarTituloPositivo(b.tituloCard, termosPositivos) -
+              pontuarTituloPositivo(a.tituloCard, termosPositivos)
           );
         }
+
+        // Visita /jobs/view/<id>/ para cada vaga nova até atingir a meta
+        for (const item of filaDaPagina) {
+          if (novasSalvas >= META_VAGAS_NOVAS || salvasNestaBusca >= metaEstaBusca) {
+            break;
+          }
+
+          const { linkedinId, tituloCard } = item;
+          const urlCanonica = `https://www.linkedin.com/jobs/view/${linkedinId}/`;
+
+          try {
+            await page.goto(urlCanonica, { waitUntil: "domcontentloaded" });
+            await page.waitForTimeout(1200);
+
+            const encerradaLoc = page
+              .locator("main")
+              .getByText(
+                /não aceita mais candidaturas|no longer accepting applications|candidaturas encerradas/i
+              )
+              .first();
+            if (await encerradaLoc.isVisible().catch(() => false)) {
+              console.log(
+                `  - [${linkedinId}] Vaga encerrada ("Não aceita mais candidaturas"), ignorando.`
+              );
+              continue;
+            }
+
+            const tituloPagina = await obterTextoPrimeiroSeletor(page, [
+              "main h1",
+              ".job-details-jobs-unified-top-card__job-title",
+              ".jobs-unified-top-card__job-title",
+              "h1",
+            ]);
+            const tituloDoc = (await page.title().catch(() => ""))
+              .replace(/\s*\|\s*LinkedIn.*$/i, "")
+              .trim();
+
+            const titulo =
+              tituloPagina || tituloCard || tituloDoc || "Título não identificado";
+
+            if (termosBloqueados.length > 0) {
+              const termoBloqueado = encontrarTermoBloqueado(
+                titulo,
+                termosBloqueados
+              );
+              if (termoBloqueado) {
+                totalDescartadasPreFiltro++;
+                console.log(
+                  `  x [${linkedinId}] Pré-filtro descartou "${titulo}" (termo: "${termoBloqueado}")`
+                );
+                continue;
+              }
+            }
+
+            const descricao = await extrairDescricaoDaPaginaVaga(page);
+            if (!descricao) {
+              console.warn(
+                `  ! [${linkedinId}] Descrição vazia em ${urlCanonica}, ignorando.`
+              );
+              continue;
+            }
+
+            const empresa = await extrairEmpresaDaPaginaVaga(page);
+            const easyApply = await detectarEasyApply(page);
+
+            const inserida = inserirVaga({
+              linkedin_id: linkedinId,
+              url: urlCanonica,
+              titulo,
+              empresa,
+              descricao,
+              easy_apply: easyApply,
+            });
+
+            if (inserida) {
+              novasSalvas++;
+              salvasNestaBusca++;
+              console.log(
+                `  + [${novasSalvas}/${META_VAGAS_NOVAS}] Salva: "${titulo}" @ ${empresa} (${
+                  easyApply ? "Easy Apply" : "Externa"
+                })`
+              );
+            }
+
+            await page.waitForTimeout(900 + Math.floor(Math.random() * 700));
+          } catch (errVaga) {
+            console.warn(
+              `  ! Erro ao capturar detalhes da vaga ${linkedinId}:`,
+              errVaga instanceof Error ? errVaga.message : errVaga
+            );
+          }
+        }
+      }
+
+      if (sessaoBloqueada) {
+        break;
       }
     }
   } finally {
     await context.close();
   }
 
-  console.log(`\nColeta concluída! Total de vagas novas salvas hoje: ${novasSalvas}`);
+  const resumoFiltro =
+    totalDescartadasPreFiltro > 0
+      ? ` (${totalDescartadasPreFiltro} descartada(s) pelo pré-filtro de título)`
+      : "";
+  console.log(
+    `\nColeta concluída! Total de vagas novas salvas hoje: ${novasSalvas}${resumoFiltro}`
+  );
 }
 
 coletarVagas().catch((err) => {

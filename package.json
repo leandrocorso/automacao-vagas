@@ -11,7 +11,9 @@
     "gerar": "tsx src/gerarMateriais.ts",
     "aplicar": "tsx src/aplicar.ts",
     "drive-login": "tsx src/driveLogin.ts",
-    "typecheck": "tsc --noEmit"
+    "otimizar-busca": "tsx src/otimizarBusca.ts",
+    "typecheck": "tsc --noEmit",
+    "start": "npm run otimizar-busca && npm run coletar && npm run analisar && npm run email && npm run gerar -- --nota-minima=7"
   },
   "repository": {
     "type": "git",
