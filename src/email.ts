@@ -6,6 +6,8 @@ import {
   VagaRow,
 } from "./db.js";
 
+const NOTA_MINIMA_EMAIL = 7;
+
 function escaparHtml(texto: string): string {
   return texto
     .replace(/&/g, "&amp;")
@@ -76,7 +78,7 @@ function montarHtmlEmail(vagas: VagaRow[]): string {
     <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:720px;margin:0 auto;padding:16px;background:#f3f4f6;">
       <h2 style="margin-top:0;color:#111827;">Triagem de Vagas LinkedIn (${vagas.length} vaga${vagas.length === 1 ? "" : "s"})</h2>
       <p style="color:#4b5563;font-size:14px;">
-        Vagas ordenadas da maior para a menor nota de aderência ao perfil:
+        Vagas com nota &ge; ${NOTA_MINIMA_EMAIL.toFixed(1)}, ordenadas da maior para a menor aderência ao perfil:
       </p>
       ${cardsHtml}
     </div>
@@ -110,10 +112,10 @@ async function enviarEmailTriagem(): Promise<void> {
     );
   }
 
-  const vagas = listarVagasPendentesEmailTriagem();
+  const vagas = listarVagasPendentesEmailTriagem(NOTA_MINIMA_EMAIL);
   if (vagas.length === 0) {
     console.log(
-      "Nenhuma vaga analisada pendente de envio (email_triagem_enviado = 0)."
+      `Nenhuma vaga analisada pendente de envio com nota >= ${NOTA_MINIMA_EMAIL.toFixed(1)} (email_triagem_enviado = 0).`
     );
     return;
   }

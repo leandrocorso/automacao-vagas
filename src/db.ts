@@ -121,9 +121,10 @@ const stmtSalvarAnalise = db.prepare<[number, string, number]>(`
   WHERE id = ?
 `);
 
-const stmtPendentesEmail = db.prepare<[], VagaRow>(`
+const stmtPendentesEmail = db.prepare<[number], VagaRow>(`
   SELECT * FROM vagas
   WHERE nota IS NOT NULL
+    AND nota >= ?
     AND email_triagem_enviado = 0
   ORDER BY nota DESC, id ASC
 `);
@@ -208,8 +209,8 @@ export function salvarAnaliseVaga(
   stmtSalvarAnalise.run(nota, analiseTexto, id);
 }
 
-export function listarVagasPendentesEmailTriagem(): VagaRow[] {
-  return stmtPendentesEmail.all();
+export function listarVagasPendentesEmailTriagem(notaMinima = 7): VagaRow[] {
+  return stmtPendentesEmail.all(notaMinima);
 }
 
 export const marcarEmailTriagemEnviado = db.transaction((ids: number[]) => {
