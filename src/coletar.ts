@@ -7,7 +7,9 @@ const BROWSER_DATA_DIR = path.resolve(process.cwd(), "browser-data");
 const DEBUG_SCREENSHOT_PATH = path.resolve(process.cwd(), "debug-coleta.png");
 const SELETOR_CARDS =
   'li[data-occludable-job-id], [data-job-id], a[href*="/jobs/view/"]';
-const META_VAGAS_NOVAS = 3;
+const META_VAGAS_NOVAS = process.env.META_VAGAS_NOVAS
+  ? parseInt(process.env.META_VAGAS_NOVAS, 10)
+  : 20;
 const MAX_PAGINAS = 10;
 
 function idNumericoValido(id: string | null | undefined): id is string {

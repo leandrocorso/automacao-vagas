@@ -20,13 +20,21 @@ db.exec(`
     analise_texto TEXT,
     status TEXT NOT NULL DEFAULT 'COLETADA',
     email_triagem_enviado INTEGER NOT NULL DEFAULT 0,
+    drive_url TEXT,
     criado_em TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
   );
 `);
 
+const colunasExistentes = db
+  .pragma("table_info(vagas)") as Array<{ name: string }>;
+if (!colunasExistentes.some((col) => col.name === "drive_url")) {
+  db.exec("ALTER TABLE vagas ADD COLUMN drive_url TEXT;");
+}
+
 export type StatusVaga =
   | "COLETADA"
   | "ANALISADA"
+  | "PRONTA"
   | "ENVIADA"
   | "EXTERNA_MANUAL"
   | "ERRO";
@@ -43,6 +51,7 @@ export interface VagaRow {
   analise_texto: string | null;
   status: StatusVaga;
   email_triagem_enviado: number;
+  drive_url: string | null;
   criado_em: string;
 }
 
@@ -102,6 +111,26 @@ const stmtMarcarEmail = db.prepare<[number]>(
   "UPDATE vagas SET email_triagem_enviado = 1 WHERE id = ?"
 );
 
+const stmtPorId = db.prepare<[number], VagaRow>(
+  "SELECT * FROM vagas WHERE id = ?"
+);
+
+const stmtPorLinkedinId = db.prepare<[string], VagaRow>(
+  "SELECT * FROM vagas WHERE linkedin_id = ?"
+);
+
+const stmtAtualizarStatus = db.prepare<[StatusVaga, number]>(
+  "UPDATE vagas SET status = ? WHERE id = ?"
+);
+
+const stmtSalvarDriveUrl = db.prepare<[string, number]>(
+  "UPDATE vagas SET drive_url = ? WHERE id = ?"
+);
+
+const stmtListarAnalisadas = db.prepare<[], VagaRow>(
+  "SELECT * FROM vagas WHERE nota IS NOT NULL ORDER BY nota DESC, id ASC"
+);
+
 export function vagaExistePorLinkedinId(linkedinId: string): boolean {
   return Boolean(stmtExiste.get(linkedinId));
 }
@@ -139,3 +168,43 @@ export const marcarEmailTriagemEnviado = db.transaction((ids: number[]) => {
     stmtMarcarEmail.run(id);
   }
 });
+
+export function buscarVagaPorIdentificador(
+  identificador: string,
+  modo: "auto" | "id" | "linkedin_id" = "auto"
+): VagaRow | undefined {
+  const limpo = identificador.trim();
+  if (!limpo) return undefined;
+
+  if (modo === "id") {
+    const idNum = Number(limpo);
+    return Number.isInteger(idNum) ? stmtPorId.get(idNum) : undefined;
+  }
+
+  if (modo === "linkedin_id") {
+    return stmtPorLinkedinId.get(limpo);
+  }
+
+  // Modo "auto": tenta primeiro por linkedin_id; se não achar e for inteiro, busca pelo id interno
+  const porLinkedin = stmtPorLinkedinId.get(limpo);
+  if (porLinkedin) return porLinkedin;
+
+  const idNum = Number(limpo);
+  if (Number.isInteger(idNum) && idNum > 0) {
+    return stmtPorId.get(idNum);
+  }
+
+  return undefined;
+}
+
+export function atualizarStatusVaga(id: number, status: StatusVaga): void {
+  stmtAtualizarStatus.run(status, id);
+}
+
+export function salvarDriveUrlVaga(id: number, driveUrl: string): void {
+  stmtSalvarDriveUrl.run(driveUrl, id);
+}
+
+export function listarVagasAnalisadas(): VagaRow[] {
+  return stmtListarAnalisadas.all();
+}

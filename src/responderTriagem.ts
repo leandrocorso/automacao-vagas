@@ -1,10 +1,17 @@
 import "dotenv/config";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { GoogleGenAI, Type } from "@google/genai";
+import { Type, Schema } from "@google/genai";
 import { carregarBasePerfil } from "./perfil.js";
+import { gerarJsonEstruturado } from "./gemini.js";
 
-export type TipoCampoFormulario = "text" | "number" | "textarea" | "select" | "radio" | "checkbox";
+export type TipoCampoFormulario =
+  | "text"
+  | "number"
+  | "textarea"
+  | "select"
+  | "radio"
+  | "checkbox";
 
 export interface PerguntaTriagem {
   id: string;
@@ -28,7 +35,35 @@ interface ContextoVaga {
   descricao: string;
 }
 
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+const triagemSchema: Schema = {
+  type: Type.OBJECT,
+  properties: {
+    respostas: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          id: { type: Type.STRING },
+          resposta: { type: Type.STRING },
+          confianca: {
+            type: Type.STRING,
+            enum: ["alta", "media", "baixa"],
+          },
+          precisa_revisao: { type: Type.BOOLEAN },
+          justificativa: { type: Type.STRING },
+        },
+        required: [
+          "id",
+          "resposta",
+          "confianca",
+          "precisa_revisao",
+          "justificativa",
+        ],
+      },
+    },
+  },
+  required: ["respostas"],
+};
 
 export async function responderPerguntasTriagem(
   vaga: ContextoVaga,
@@ -37,7 +72,7 @@ export async function responderPerguntasTriagem(
   if (perguntas.length === 0) return [];
 
   const systemPrompt = fs.readFileSync(
-    path.resolve("./prompts/career-assistant.md"),
+    path.resolve(process.cwd(), "prompts/career-assistant.md"),
     "utf-8"
   );
   const basePerfil = carregarBasePerfil("./perfil");
@@ -61,48 +96,14 @@ REGRAS DE PREENCHIMENTO:
 5. Se a informação não existir nos arquivos do candidato ou envolver dado sensível (documentos, dependentes), deixe "resposta" vazia, marque "confianca": "baixa" e "precisa_revisao": true.
 `;
 
-  const response = await ai.models.generateContent({
-    model: "gemini-2.5-flash",
-    contents: prompt,
-    config: {
+  const { dados } = await gerarJsonEstruturado<{ respostas: RespostaTriagem[] }>(
+    {
+      prompt,
+      schema: triagemSchema,
       systemInstruction: systemPrompt,
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          respostas: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                id: { type: Type.STRING },
-                resposta: { type: Type.STRING },
-                confianca: {
-                  type: Type.STRING,
-                  enum: ["alta", "media", "baixa"],
-                },
-                precisa_revisao: { type: Type.BOOLEAN },
-                justificativa: { type: Type.STRING },
-              },
-              required: [
-                "id",
-                "resposta",
-                "confianca",
-                "precisa_revisao",
-                "justificativa",
-              ],
-            },
-          },
-        },
-        required: ["respostas"],
-      },
-    },
-  });
+      temperature: 0.15,
+    }
+  );
 
-  if (!response.text) {
-    throw new Error("Resposta vazia da API do Gemini ao processar triagem.");
-  }
-
-  const parsed = JSON.parse(response.text) as { respostas: RespostaTriagem[] };
-  return parsed.respostas;
+  return dados.respostas;
 }

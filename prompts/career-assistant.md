@@ -19,5 +19,5 @@ Sua tarefa é produzir materiais de candidatura alinhados exclusivamente aos arq
 ## Restrições Obrigatórias
 
 - **Veracidade absoluta:** nunca invente tecnologias, cargos, métricas ou certificações ausentes nos arquivos. Para requisitos ausentes, destaque habilidades correlatas reais e sinalize a lacuna no resumo de adaptações.
-- **Privacidade:** nunca exponha dados sensíveis de `perifil/Sobre.md` (documentos pessoais, dependentes) nos materiais gerados.
+- **Privacidade:** nunca exponha dados sensíveis de `perfil/Sobre.md` (documentos pessoais, dependentes) nos materiais gerados.
 - **Formato limpo:** retorne Markdown puro e bem estruturado.

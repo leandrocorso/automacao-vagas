@@ -14,10 +14,11 @@
 2. **Coleta (`src/coletar.ts`)**: Busca vagas no LinkedIn, deduplica pelo `linkedin_id` (`UNIQUE` no SQLite), captura título, empresa, descrição e flag `easy_apply` na mesma visita. Meta: 20 vagas novas/dia.
 3. **Análise e Ranqueamento (`src/analisar.ts`)**: Lê arquivos `.md` do perfil em `./perfil/`, avalia vagas com `nota IS NULL` via API do Gemini, gera nota (0–10), pontos fortes, pontos fracos e veredito, e atualiza o banco (`status = 'ANALISADA'`).
 4. **E-mail de Triagem (`src/email.ts`)**: Envia e-mail ordenado por maior nota com links e análises das vagas onde `email_triagem_enviado = 0`.
-5. **[Entrega 2] Geração de Material**: Script recebe ID da vaga, usa system prompt da skill `career-assistant` via `@google/genai` + arquivos `./perfil/*.md` para gerar currículo (PDF via Playwright HTML->PDF) e carta de apresentação.
+5. **[Entrega 2] Geração de Material (`src/gerarMateriais.ts` + `src/drive.ts`)**: Script recebe ID da vaga, usa system prompt da skill `career-assistant` via `@google/genai` + arquivos `./perfil/*.md` para gerar currículo (PDF via Playwright HTML->PDF) e carta de apresentação localmente em `./vagas/` e enviar automaticamente via API oficial do Google Drive para `Meu Drive -> Curriculo e vagas -> vagas -> <nome-da-empresa>`.
 6. **[Entrega 2] Aplicação Assistida**: Playwright abre vaga Easy Apply, anexa PDF, preenche formulários e pausa para revisão humana antes do clique final.
 7. **[Entrega 2] Controle de Status**: Atualizar status no banco (`ENVIADA`, `EXTERNA_MANUAL`, `ERRO`) + screenshot em caso de erro.
 8. **[Entrega 2] E-mail de Relatório**: Resumo de sucessos e erros das aplicações.
+9. **[Entrega 3] Serviço Diário Autônomo (`src/pipeline.ts` + systemd timer)**: Executa diariamente de forma autônoma (`coletar` -> `analisar` -> `email`), detecta expiração/bloqueio da sessão do LinkedIn (`/login`, `/authwall`, `/checkpoint`), envia alerta imediato por e-mail quando a sessão expirar e fornece comando direto para renovação manual do login (`npm run login`).
 
 ## Escopo Atual: Entrega 1 (Etapas 1 a 4)
 

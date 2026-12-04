@@ -1,18 +1,15 @@
 import "dotenv/config";
-import {
-  GoogleGenAI,
-  Type,
-  Schema,
-  GenerateContentResponse,
-} from "@google/genai";
+import { Type, Schema } from "@google/genai";
 import { listarVagasPendentesAnalise, salvarAnaliseVaga, VagaRow } from "./db.js";
 import { carregarBasePerfil } from "./perfil.js";
+import {
+  aguardar,
+  gerarJsonEstruturado,
+  MODELO_FALLBACK,
+  MODELO_GEMINI,
+  obterClienteGemini,
+} from "./gemini.js";
 
-const MODELO_GEMINI = process.env.GEMINI_MODEL?.trim() || "gemini-3.8-flash";
-const MODELO_FALLBACK = process.env.GEMINI_FALLBACK_MODEL?.trim() || "";
-const MAX_TENTATIVAS = 4;
-const ESPERA_BASE_MS = 2000;
-const JITTER_MAX_MS = 500;
 const PAUSA_ENTRE_VAGAS_MS = 1200;
 
 interface AnaliseEstruturada {
@@ -51,78 +48,6 @@ const analiseSchema: Schema = {
   required: ["nota", "pontos_fortes", "pontos_fracos", "veredito"],
 };
 
-function aguardar(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function ehErroTransitorioGemini(err: unknown): boolean {
-  if (!err) return false;
-
-  const obj = err as Record<string, unknown>;
-  const erroInterno =
-    typeof obj.error === "object" && obj.error !== null
-      ? (obj.error as Record<string, unknown>)
-      : undefined;
-
-  const statusNumerico = Number(
-    obj.status ?? obj.code ?? erroInterno?.code ?? NaN
-  );
-  if (statusNumerico === 503 || statusNumerico === 429) {
-    return true;
-  }
-
-  const statusTexto = String(erroInterno?.status ?? "");
-  if (/^(UNAVAILABLE|RESOURCE_EXHAUSTED)$/i.test(statusTexto)) {
-    return true;
-  }
-
-  const mensagem = err instanceof Error ? err.message : String(err);
-  return /\b(503|429)\b|UNAVAILABLE|RESOURCE_EXHAUSTED/i.test(mensagem);
-}
-
-async function gerarConteudoComRetry(
-  ai: GoogleGenAI,
-  modelo: string,
-  prompt: string,
-  maxTentativas = MAX_TENTATIVAS
-): Promise<GenerateContentResponse> {
-  let ultimoErro: unknown;
-
-  for (let tentativa = 1; tentativa <= maxTentativas; tentativa++) {
-    try {
-      return await ai.models.generateContent({
-        model: modelo,
-        contents: prompt,
-        config: {
-          responseMimeType: "application/json",
-          responseSchema: analiseSchema,
-          temperature: 0.2,
-        },
-      });
-    } catch (err) {
-      ultimoErro = err;
-
-      if (tentativa < maxTentativas && ehErroTransitorioGemini(err)) {
-        const jitter = Math.floor(Math.random() * (JITTER_MAX_MS + 1));
-        const esperaMs = ESPERA_BASE_MS * Math.pow(2, tentativa - 1) + jitter;
-        console.warn(
-          `  ! [${modelo}] Erro transitório (503/429/UNAVAILABLE) na tentativa ${tentativa}/${maxTentativas}. Aguardando ${esperaMs}ms...`
-        );
-        await aguardar(esperaMs);
-        continue;
-      }
-
-      throw err;
-    }
-  }
-
-  throw ultimoErro;
-}
-
-function carregarPerfilMarkdown(): string {
-  return carregarBasePerfil("./perfil");
-}
-
 function formatarAnaliseTexto(analise: AnaliseEstruturada): string {
   const fortes =
     analise.pontos_fortes.length > 0
@@ -147,7 +72,6 @@ function formatarAnaliseTexto(analise: AnaliseEstruturada): string {
 }
 
 async function avaliarVagaComGemini(
-  ai: GoogleGenAI,
   perfilCompleto: string,
   vaga: VagaRow
 ): Promise<{ nota: number; analiseTexto: string; modeloUsado: string }> {
@@ -167,34 +91,13 @@ Descrição da Vaga:
 ${vaga.descricao}
 `;
 
-  let response: GenerateContentResponse;
-  let modeloUsado = MODELO_GEMINI;
-
-  try {
-    response = await gerarConteudoComRetry(
-      ai,
-      MODELO_GEMINI,
+  const { dados: parsed, modeloUsado } =
+    await gerarJsonEstruturado<AnaliseEstruturada>({
       prompt,
-      MAX_TENTATIVAS
-    );
-  } catch (errPrincipal) {
-    if (MODELO_FALLBACK && MODELO_FALLBACK !== MODELO_GEMINI) {
-      console.warn(
-        `  ! Falha no modelo principal "${MODELO_GEMINI}". Tentando 1 vez com fallback "${MODELO_FALLBACK}"...`
-      );
-      modeloUsado = MODELO_FALLBACK;
-      response = await gerarConteudoComRetry(ai, MODELO_FALLBACK, prompt, 1);
-    } else {
-      throw errPrincipal;
-    }
-  }
+      schema: analiseSchema,
+      temperature: 0.2,
+    });
 
-  const textoJson = response.text;
-  if (!textoJson) {
-    throw new Error("Resposta vazia da API do Gemini.");
-  }
-
-  const parsed = JSON.parse(textoJson) as AnaliseEstruturada;
   const notaBruta = Number(parsed.nota);
   if (!Number.isFinite(notaBruta)) {
     throw new Error(
@@ -214,11 +117,9 @@ ${vaga.descricao}
   };
 }
 
-async function analisarVagasPendentes(): Promise<void> {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
-  if (!apiKey) {
-    throw new Error("Variável GEMINI_API_KEY não definida no arquivo .env.");
-  }
+export async function analisarVagasPendentes(): Promise<void> {
+  // Valida GEMINI_API_KEY logo no início
+  obterClienteGemini();
 
   console.log(
     `Modelo Gemini selecionado: ${MODELO_GEMINI}${
@@ -226,7 +127,7 @@ async function analisarVagasPendentes(): Promise<void> {
     }`
   );
 
-  const perfilCompleto = carregarPerfilMarkdown();
+  const perfilCompleto = carregarBasePerfil("./perfil");
   const pendentes = listarVagasPendentesAnalise();
 
   if (pendentes.length === 0) {
@@ -238,7 +139,6 @@ async function analisarVagasPendentes(): Promise<void> {
     `Iniciando análise de ${pendentes.length} vaga(s) utilizando o modelo "${MODELO_GEMINI}"...`
   );
 
-  const ai = new GoogleGenAI({ apiKey });
   let analisadasComSucesso = 0;
 
   for (let i = 0; i < pendentes.length; i++) {
@@ -247,7 +147,6 @@ async function analisarVagasPendentes(): Promise<void> {
 
     try {
       const { nota, analiseTexto, modeloUsado } = await avaliarVagaComGemini(
-        ai,
         perfilCompleto,
         vaga
       );
@@ -275,7 +174,9 @@ async function analisarVagasPendentes(): Promise<void> {
   );
 }
 
-analisarVagasPendentes().catch((err) => {
-  console.error("Erro na execução da análise:", err);
-  process.exit(1);
-});
+if (require.main === module) {
+  analisarVagasPendentes().catch((err) => {
+    console.error("Erro na execução da análise:", err);
+    process.exit(1);
+  });
+}

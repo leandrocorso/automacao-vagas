@@ -8,6 +8,8 @@
     "coletar": "tsx src/coletar.ts",
     "analisar": "tsx src/analisar.ts",
     "email": "tsx src/email.ts",
+    "gerar": "tsx src/gerarMateriais.ts",
+    "drive-login": "tsx src/driveLogin.ts",
     "typecheck": "tsc --noEmit"
   },
   "repository": {
@@ -18,6 +20,7 @@
   "type": "commonjs",
   "dependencies": {
     "@google/genai": "^3.6.1",
+    "@googleapis/drive": "^27.1.0",
     "better-sqlite3": "^13.2.0",
     "dotenv": "^18.0.10",
     "marked": "^18.3.0",
