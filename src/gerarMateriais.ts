@@ -16,14 +16,15 @@ import {
 import { carregarBasePerfil } from "./perfil.js";
 import {
   aguardar,
+  formatarResumoModelos,
   gerarJsonEstruturado,
-  MODELO_FALLBACK,
-  MODELO_GEMINI,
+  MODELO_GEMINI_MATERIAIS,
   obterClienteGemini,
 } from "./gemini.js";
 import { enviarPacoteVagaParaDrive } from "./drive.js";
 
 const PAUSA_ENTRE_VAGAS_MS = 1200;
+const PAUSA_APOS_ERRO_MS = 6000;
 
 export interface PacoteCandidatura {
   curriculo_md: string;
@@ -331,9 +332,7 @@ export async function gerarMaterialParaVaga(
   const basePerfil = carregarBasePerfil("./perfil");
 
   console.log(
-    `Modelo Gemini selecionado: ${MODELO_GEMINI}${
-      MODELO_FALLBACK ? ` (fallback: ${MODELO_FALLBACK})` : ""
-    }`
+    `Modelo Gemini selecionado: ${formatarResumoModelos(MODELO_GEMINI_MATERIAIS)}`
   );
   console.log(
     `Gerando pacote para [ID #${vaga.id} | ${vaga.linkedin_id}]: "${vaga.titulo}" — ${vaga.empresa}...`
@@ -358,6 +357,7 @@ Gere o pacote completo de candidatura seguindo rigorosamente as instruções do 
       schema: pacoteSchema,
       systemInstruction: systemPrompt,
       temperature: 0.25,
+      modelo: MODELO_GEMINI_MATERIAIS,
     });
 
   fs.mkdirSync(pastaSaida, { recursive: true });
@@ -457,10 +457,12 @@ export async function gerarMateriaisEmLote(
       `\n${prefixo} Nota ${(vaga.nota ?? 0).toFixed(1)} | #${vaga.id} "${vaga.titulo}" @ ${vaga.empresa}`
     );
 
+    let houveErro = false;
     try {
       await gerarMaterialParaVaga(String(vaga.id), "id", apenasDrive);
       sucessos++;
     } catch (err) {
+      houveErro = true;
       falhas++;
       console.error(
         `${prefixo} Erro ao processar vaga #${vaga.id} (${vaga.titulo}):`,
@@ -469,7 +471,7 @@ export async function gerarMateriaisEmLote(
     }
 
     if (!apenasDrive && i < vagas.length - 1) {
-      await aguardar(PAUSA_ENTRE_VAGAS_MS);
+      await aguardar(houveErro ? PAUSA_APOS_ERRO_MS : PAUSA_ENTRE_VAGAS_MS);
     }
   }
 

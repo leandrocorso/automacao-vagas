@@ -17,15 +17,40 @@ function listarArquivosMd(dirBase: string, dirAtual = dirBase): string[] {
   return arquivos;
 }
 
-export function carregarBasePerfil(pastaPerfil = "./perfil"): string {
+export interface OpcoesBasePerfil {
+  excluirArquivos?: string[];
+}
+
+export function carregarBasePerfil(
+  pastaPerfil = "./perfil",
+  opcoes?: OpcoesBasePerfil
+): string {
   const dirAbsoluto = path.resolve(pastaPerfil);
   const arquivos = listarArquivosMd(dirAbsoluto);
 
-  if (arquivos.length === 0) {
+  const exclusoes = new Set(
+    (opcoes?.excluirArquivos ?? []).map((item) =>
+      item.replace(/\\/g, "/").trim().toLowerCase()
+    )
+  );
+
+  const filtrados =
+    exclusoes.size === 0
+      ? arquivos
+      : arquivos.filter((caminho) => {
+          const relativo = path
+            .relative(dirAbsoluto, caminho)
+            .replace(/\\/g, "/")
+            .toLowerCase();
+          const nomeBase = path.basename(caminho).toLowerCase();
+          return !exclusoes.has(relativo) && !exclusoes.has(nomeBase);
+        });
+
+  if (filtrados.length === 0) {
     throw new Error(`Nenhum arquivo .md encontrado em ${dirAbsoluto}`);
   }
 
-  return arquivos
+  return filtrados
     .map((caminho) => {
       const relativo = path.relative(dirAbsoluto, caminho).replace(/\\/g, "/");
       const conteudo = fs.readFileSync(caminho, "utf-8");

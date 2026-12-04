@@ -13,8 +13,8 @@ import {
   listarArquivosPerfilDrive,
 } from "./drive.js";
 import {
+  formatarResumoModelos,
   gerarJsonEstruturado,
-  MODELO_FALLBACK,
   MODELO_GEMINI,
   obterClienteGemini,
 } from "./gemini.js";
@@ -358,9 +358,9 @@ export async function otimizarBuscaPerfil(opcoes?: {
   );
 
   console.log(
-    `Gerando estratégia de busca com Gemini (${MODELO_GEMINI}${
-      MODELO_FALLBACK ? `, fallback: ${MODELO_FALLBACK}` : ""
-    }) considerando ${historico.totalAnalisadas} vaga(s) do histórico...`
+    `Gerando estratégia de busca com Gemini (${formatarResumoModelos(
+      MODELO_GEMINI
+    )}) considerando ${historico.totalAnalisadas} vaga(s) do histórico...`
   );
 
   const prompt = `Você é um especialista em recrutamento técnico e Boolean Search no LinkedIn.
