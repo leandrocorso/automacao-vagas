@@ -4,17 +4,14 @@ import path from "node:path";
 import { inserirVaga, vagaExistePorLinkedinId } from "./db.js";
 
 const BROWSER_DATA_DIR = path.resolve(process.cwd(), "browser-data");
-const META_VAGAS_NOVAS = 20;
+const DEBUG_SCREENSHOT_PATH = path.resolve(process.cwd(), "debug-coleta.png");
+const SELETOR_CARDS =
+  'li[data-occludable-job-id], [data-job-id], a[href*="/jobs/view/"]';
+const META_VAGAS_NOVAS = 3;
 const MAX_PAGINAS = 10;
 
-function extrairLinkedinIdDeTexto(texto: string | null): string | null {
-  if (!texto) return null;
-  const matchView = texto.match(/\/jobs\/view\/(\d+)/);
-  if (matchView?.[1]) return matchView[1];
-  const matchParam = texto.match(/currentJobId=(\d+)/);
-  if (matchParam?.[1]) return matchParam[1];
-  if (/^\d+$/.test(texto.trim())) return texto.trim();
-  return null;
+function idNumericoValido(id: string | null | undefined): id is string {
+  return Boolean(id && /^\d+$/.test(id.trim()));
 }
 
 function limparTextoUnico(texto: string): string {
@@ -23,11 +20,31 @@ function limparTextoUnico(texto: string): string {
     .map((l) => l.trim())
     .filter(Boolean);
   if (linhas.length === 0) return "";
-  // LinkedIn às vezes duplica o título para leitores de tela na segunda linha
   if (linhas.length >= 2 && linhas[0] === linhas[1]) {
     return linhas[0];
   }
   return linhas[0];
+}
+
+function formatarSlugEmpresa(href: string): string {
+  const match = href.match(/\/company\/([^/?#]+)/i);
+  if (!match?.[1]) return "";
+
+  let slug = match[1];
+  try {
+    slug = decodeURIComponent(slug);
+  } catch {
+    // Mantém slug bruto caso decodeURIComponent falhe
+  }
+
+  slug = slug.trim();
+  if (!slug || /^\d+$/.test(slug)) return "";
+
+  return slug
+    .split(/[-_]+/)
+    .filter(Boolean)
+    .map((palavra) => palavra.charAt(0).toUpperCase() + palavra.slice(1))
+    .join(" ");
 }
 
 async function obterTextoPrimeiroSeletor(
@@ -44,12 +61,180 @@ async function obterTextoPrimeiroSeletor(
   return "";
 }
 
+async function clicarVerMaisSeExistir(box: Locator, page: Page): Promise<void> {
+  const padraoVerMais =
+    /^(…\s*)?(ver mais|exibir mais|mostrar mais|mais|see more|show more|more)$/i;
+
+  // Verifica botão tanto dentro do próprio box quanto no container pai imediato
+  const escopos = [box, box.locator("..")];
+
+  for (const escopo of escopos) {
+    const botoesTestId = escopo.locator('[data-testid="expandable-text-button"]');
+    if ((await botoesTestId.count()) > 0) {
+      const btn = botoesTestId.first();
+      if (await btn.isVisible().catch(() => false)) {
+        const txt = (await btn.innerText().catch(() => "")).trim();
+        if (!/menos|less/i.test(txt)) {
+          await btn.scrollIntoViewIfNeeded().catch(() => {});
+          await btn.click({ timeout: 3000 }).catch(() => {});
+          await page.waitForTimeout(400);
+          return;
+        }
+      }
+    }
+
+    const candidatos = escopo.locator('button, [role="button"]');
+    const total = await candidatos.count();
+    for (let i = 0; i < total; i++) {
+      const btn = candidatos.nth(i);
+      if (!(await btn.isVisible().catch(() => false))) continue;
+      const texto = (await btn.innerText().catch(() => ""))
+        .replace(/\.\.\./g, "…")
+        .trim();
+      if (
+        padraoVerMais.test(texto) ||
+        /ver mais|exibir mais|see more/i.test(texto)
+      ) {
+        await btn.scrollIntoViewIfNeeded().catch(() => {});
+        await btn.click({ timeout: 3000 }).catch(() => {});
+        await page.waitForTimeout(400);
+        return;
+      }
+    }
+  }
+}
+
+async function extrairDescricaoDaPaginaVaga(page: Page): Promise<string> {
+  await page
+    .locator(
+      '[data-testid="expandable-text-box"], .jobs-description__content, #job-details'
+    )
+    .first()
+    .waitFor({ state: "attached", timeout: 12000 })
+    .catch(() => {});
+
+  let boxAlvo: Locator | null = null;
+
+  // 1. Prioriza o [data-testid="expandable-text-box"] logo após o <h2> "Sobre a vaga" / "Sobe a vaga"
+  const h2SobreVaga = page
+    .locator("h2", { hasText: /sobr?e a vaga|about the job/i })
+    .first();
+
+  if ((await h2SobreVaga.count()) > 0) {
+    const posH2 = h2SobreVaga.locator(
+      'xpath=following::*[@data-testid="expandable-text-box"][1]'
+    );
+    if ((await posH2.count()) > 0) {
+      boxAlvo = posH2;
+    }
+  }
+
+  // 2. Fallback para o primeiro [data-testid="expandable-text-box"] da página
+  if (!boxAlvo) {
+    const primeiroExpandable = page
+      .locator('[data-testid="expandable-text-box"]')
+      .first();
+    if ((await primeiroExpandable.count()) > 0) {
+      boxAlvo = primeiroExpandable;
+    }
+  }
+
+  if (boxAlvo) {
+    await boxAlvo.scrollIntoViewIfNeeded().catch(() => {});
+    await clicarVerMaisSeExistir(boxAlvo, page);
+
+    const texto = (await boxAlvo.innerText().catch(() => ""))
+      .replace(/\n?\s*(…\s*)?(ver menos|exibir menos|mostrar menos|menos|see less|show less)\s*$/i, "")
+      .trim();
+
+    if (texto) return texto;
+  }
+
+  // 3. Fallback legado caso a vaga abra no layout antigo
+  const legado = page
+    .locator(".jobs-description__content, #job-details, .jobs-box__html-content")
+    .first();
+  if ((await legado.count()) > 0) {
+    return (await legado.innerText().catch(() => "")).trim();
+  }
+
+  return "";
+}
+
+async function extrairEmpresaDaPaginaVaga(page: Page): Promise<string> {
+  const linksLoc = page.locator('a[href*="/company/"]');
+  const total = await linksLoc.count();
+
+  interface CandidatoEmpresa {
+    href: string;
+    texto: string;
+    temLife: boolean;
+    visivel: boolean;
+  }
+
+  const candidatos: CandidatoEmpresa[] = [];
+
+  for (let i = 0; i < total; i++) {
+    const link = linksLoc.nth(i);
+    const href = (await link.getAttribute("href")) ?? "";
+    if (!href.includes("/company/")) continue;
+
+    const visivel = await link.isVisible().catch(() => false);
+    const textoBruto = visivel
+      ? (await link.innerText().catch(() => "")).trim()
+      : "";
+    const textoLimpo = limparTextoUnico(textoBruto);
+    const textoUtil =
+      textoLimpo && !/^(seguir|follow|saiba mais|learn more)$/i.test(textoLimpo)
+        ? textoLimpo
+        : "";
+
+    candidatos.push({
+      href,
+      texto: textoUtil,
+      temLife: href.toLowerCase().includes("/life"),
+      visivel,
+    });
+  }
+
+  const comLife = candidatos.filter((c) => c.temLife);
+  const semLife = candidatos.filter((c) => !c.temLife);
+
+  // Prioridade 1: links com /life e texto visível
+  const lifeComTexto = comLife.find((c) => Boolean(c.texto));
+  if (lifeComTexto) return lifeComTexto.texto;
+
+  // Prioridade 2: links com /life usando o slug formatado como fallback
+  for (const c of comLife) {
+    const nomeSlug = formatarSlugEmpresa(c.href);
+    if (nomeSlug) return nomeSlug;
+  }
+
+  // Prioridade 3: demais links /company/ com texto visível
+  const geralComTexto = semLife.find((c) => Boolean(c.texto));
+  if (geralComTexto) return geralComTexto.texto;
+
+  // Prioridade 4: demais links /company/ usando o slug formatado como fallback
+  for (const c of semLife) {
+    const nomeSlug = formatarSlugEmpresa(c.href);
+    if (nomeSlug) return nomeSlug;
+  }
+
+  return (
+    (await obterTextoPrimeiroSeletor(page, [
+      ".job-details-jobs-unified-top-card__company-name",
+      ".jobs-unified-top-card__company-name",
+    ])) || "Empresa não identificada"
+  );
+}
+
 async function detectarEasyApply(page: Page): Promise<boolean> {
   const seletoresBotao = [
     ".jobs-apply-button--top-card button",
     ".jobs-s-apply button",
     ".jobs-details__main-content button.jobs-apply-button",
     "button.jobs-apply-button",
+    'a[href*="openSDUIApplyFlow"]',
   ];
 
   for (const seletor of seletoresBotao) {
@@ -58,6 +243,8 @@ async function detectarEasyApply(page: Page): Promise<boolean> {
     for (let i = 0; i < total; i++) {
       const botao = botoes.nth(i);
       if (!(await botao.isVisible().catch(() => false))) continue;
+      if (seletor.includes("openSDUIApplyFlow")) return true;
+
       const texto = (await botao.innerText().catch(() => "")).toLowerCase();
       const aria = ((await botao.getAttribute("aria-label")) ?? "").toLowerCase();
       if (
@@ -69,12 +256,17 @@ async function detectarEasyApply(page: Page): Promise<boolean> {
     }
   }
 
-  const porRole = page
-    .locator(".jobs-details__main-content, .jobs-search__job-details--container, main")
+  const porRoleBotao = page
+    .locator("main")
     .getByRole("button", { name: /candidatura simplificada|easy apply/i })
     .first();
+  if (await porRoleBotao.isVisible().catch(() => false)) return true;
 
-  return await porRole.isVisible().catch(() => false);
+  const porRoleLink = page
+    .locator("main")
+    .getByRole("link", { name: /candidatura simplificada|easy apply/i })
+    .first();
+  return await porRoleLink.isVisible().catch(() => false);
 }
 
 async function rolarListaDeVagas(page: Page): Promise<void> {
@@ -104,32 +296,43 @@ async function rolarListaDeVagas(page: Page): Promise<void> {
 }
 
 async function extrairIdDoCard(card: Locator): Promise<string | null> {
-  const attrJobId =
-    (await card.getAttribute("data-occludable-job-id")) ??
-    (await card.getAttribute("data-job-id"));
-  const direto = extrairLinkedinIdDeTexto(attrJobId);
-  if (direitoValido(direto)) return direto;
+  // 1. Tenta atributo data-occludable-job-id
+  const occludableDireto = (
+    await card.getAttribute("data-occludable-job-id")
+  )?.trim();
+  if (idNumericoValido(occludableDireto)) return occludableDireto;
 
-  const innerJobDiv = card.locator("[data-job-id]").first();
-  if ((await innerJobDiv.count()) > 0) {
-    const idInner = extrairLinkedinIdDeTexto(
-      await innerJobDiv.getAttribute("data-job-id")
-    );
-    if (direitoValido(idInner)) return idInner;
+  const occludableInterno = card.locator("[data-occludable-job-id]").first();
+  if ((await occludableInterno.count()) > 0) {
+    const val = (
+      await occludableInterno.getAttribute("data-occludable-job-id")
+    )?.trim();
+    if (idNumericoValido(val)) return val;
   }
 
-  const link = card.locator("a[href*='/jobs/view/']").first();
-  if ((await link.count()) > 0) {
-    const href = await link.getAttribute("href");
-    const idHref = extrairLinkedinIdDeTexto(href);
-    if (direitoValido(idHref)) return idHref;
+  // 2. Tenta atributo data-job-id
+  const jobIdDireto = (await card.getAttribute("data-job-id"))?.trim();
+  if (idNumericoValido(jobIdDireto)) return jobIdDireto;
+
+  const jobIdInterno = card.locator("[data-job-id]").first();
+  if ((await jobIdInterno.count()) > 0) {
+    const val = (await jobIdInterno.getAttribute("data-job-id"))?.trim();
+    if (idNumericoValido(val)) return val;
+  }
+
+  // 3. Tenta regex /\/jobs\/view\/(\d+)/ no href do link interno (ou do próprio elemento)
+  const linkInterno = card.locator('a[href*="/jobs/view/"]').first();
+  const href =
+    (await linkInterno.count()) > 0
+      ? await linkInterno.getAttribute("href")
+      : await card.getAttribute("href");
+
+  if (href) {
+    const match = href.match(/\/jobs\/view\/(\d+)/);
+    if (match?.[1]) return match[1];
   }
 
   return null;
-}
-
-function direitoValido(id: string | null): id is string {
-  return Boolean(id && /^\d+$/.test(id));
 }
 
 function construirUrlPaginada(baseUrl: string, offset: number): string {
@@ -150,10 +353,13 @@ async function coletarVagas(): Promise<void> {
     );
   }
 
-  console.log(`Iniciando coleta de vagas (meta: ${META_VAGAS_NOVAS} vagas novas)...`);
+  console.log(
+    `Iniciando coleta de vagas (meta: ${META_VAGAS_NOVAS} vagas novas, limite: ${MAX_PAGINAS} páginas)...`
+  );
 
   const context = await chromium.launchPersistentContext(BROWSER_DATA_DIR, {
     headless: false,
+    args: ["--disable-dev-shm-usage"],
     slowMo: 100,
     viewport: { width: 1366, height: 850 },
   });
@@ -171,41 +377,51 @@ async function coletarVagas(): Promise<void> {
     ) {
       const offset = paginaIdx * 25;
       const urlPagina = construirUrlPaginada(searchUrl, offset);
-      console.log(`\n[Página ${paginaIdx + 1}] Acessando: ${urlPagina}`);
+      console.log(`\n[Página ${paginaIdx + 1}/${MAX_PAGINAS}] Acessando: ${urlPagina}`);
 
       await page.goto(urlPagina, { waitUntil: "domcontentloaded" });
-      await page.waitForTimeout(2500);
 
-      const urlAtual = page.url();
-      if (
-        urlAtual.includes("/login") ||
-        urlAtual.includes("/authwall") ||
-        urlAtual.includes("/checkpoint")
-      ) {
-        throw new Error(
-          `Sessão expirada ou bloqueada (${urlAtual}). Execute 'npx tsx src/login.ts' primeiro.`
-        );
+      const cards = page.locator(SELETOR_CARDS);
+      const encontrouPresenca = await cards
+        .first()
+        .waitFor({ state: "attached", timeout: 12000 })
+        .then(() => true)
+        .catch(() => false);
+
+      if (encontrouPresenca) {
+        await rolarListaDeVagas(page);
       }
 
-      await rolarListaDeVagas(page);
-
-      const cards = page.locator(
-        "li[data-occludable-job-id], div.job-card-container[data-job-id]"
-      );
       const totalCards = await cards.count();
 
       if (totalCards === 0) {
-        console.log("Nenhum card de vaga encontrado nesta página. Encerrando paginação.");
+        const urlFinal = page.url();
+        console.log("Nenhum card de vaga encontrado nesta página. Encerrando coleta.");
+        console.log(`URL atual: ${urlFinal}`);
+        await page.screenshot({ path: DEBUG_SCREENSHOT_PATH, fullPage: true });
+        console.log(`Screenshot salvo em: ${DEBUG_SCREENSHOT_PATH}`);
+        if (
+          urlFinal.includes("/login") ||
+          urlFinal.includes("/authwall") ||
+          urlFinal.includes("/checkpoint")
+        ) {
+          console.warn(
+            "Aviso: a página indica bloqueio/login/checkpoint. Verifique o debug-coleta.png ou rode 'npm run login'."
+          );
+        }
         break;
       }
 
-      console.log(`Encontrados ${totalCards} cards na página ${paginaIdx + 1}.`);
+      console.log(
+        `Encontrados ${totalCards} elementos candidatos na página ${paginaIdx + 1}.`
+      );
+
+      // Extrai todos os IDs candidatos da página de busca antes de navegar para /jobs/view/<id>/
+      const filaDaPagina: Array<{ linkedinId: string; tituloCard: string }> = [];
       let novosIdsNaPagina = 0;
 
-      for (let i = 0; i < totalCards && novasSalvas < META_VAGAS_NOVAS; i++) {
+      for (let i = 0; i < totalCards; i++) {
         const card = cards.nth(i);
-        await card.scrollIntoViewIfNeeded().catch(() => {});
-
         const linkedinId = await extrairIdDoCard(card);
         if (!linkedinId) continue;
 
@@ -218,66 +434,59 @@ async function coletarVagas(): Promise<void> {
           continue;
         }
 
+        const linkTitulo = card
+          .locator("a.job-card-container__link, a.job-card-list__title--link, a")
+          .first();
+        const tituloCard = limparTextoUnico(
+          (await linkTitulo.count()) > 0
+            ? await linkTitulo.innerText().catch(() => "")
+            : await card.innerText().catch(() => "")
+        );
+
+        filaDaPagina.push({ linkedinId, tituloCard });
+      }
+
+      if (novosIdsNaPagina === 0) {
+        if (paginaIdx === 0) {
+          console.log(`URL atual: ${page.url()}`);
+          await page.screenshot({ path: DEBUG_SCREENSHOT_PATH, fullPage: true });
+          console.log(`Screenshot salvo em: ${DEBUG_SCREENSHOT_PATH}`);
+        }
+        console.log("Nenhuma vaga inédita encontrada nesta página. Encerrando busca.");
+        break;
+      }
+
+      // Visita /jobs/view/<id>/ para cada vaga nova até atingir a meta
+      for (const item of filaDaPagina) {
+        if (novasSalvas >= META_VAGAS_NOVAS) break;
+
+        const { linkedinId, tituloCard } = item;
         const urlCanonica = `https://www.linkedin.com/jobs/view/${linkedinId}/`;
 
         try {
-          // Clica no card para carregar os detalhes no painel lateral na mesma visita
-          const linkTituloCard = card
-            .locator("a.job-card-container__link, a.job-card-list__title--link, a")
-            .first();
+          await page.goto(urlCanonica, { waitUntil: "domcontentloaded" });
+          await page.waitForTimeout(1200);
 
-          if ((await linkTituloCard.count()) > 0) {
-            await linkTituloCard.click({ timeout: 5000 });
-          } else {
-            await card.click({ timeout: 5000 });
-          }
-
-          await page.waitForTimeout(1400);
-
-          const descricaoLoc = page
-            .locator(
-              ".jobs-description__content, #job-details, .jobs-box__html-content"
-            )
-            .first();
-          await descricaoLoc.waitFor({ state: "visible", timeout: 10000 });
-
-          const tituloFallbackCard = limparTextoUnico(
-            await linkTituloCard.innerText().catch(() => "")
-          );
-          const empresaFallbackCard = limparTextoUnico(
-            await card
-              .locator(
-                ".artdeco-entity-lockup__subtitle, .job-card-container__primary-description"
-              )
-              .first()
-              .innerText()
-              .catch(() => "")
-          );
-
-          const titulo =
-            (await obterTextoPrimeiroSeletor(page, [
-              ".job-details-jobs-unified-top-card__job-title",
-              ".jobs-unified-top-card__job-title",
-              ".jobs-details__main-content h1",
-              "h1",
-            ])) ||
-            tituloFallbackCard ||
-            "Título não identificado";
-
-          const empresa =
-            (await obterTextoPrimeiroSeletor(page, [
-              ".job-details-jobs-unified-top-card__company-name",
-              ".jobs-unified-top-card__company-name",
-            ])) ||
-            empresaFallbackCard ||
-            "Empresa não identificada";
-
-          const descricao = (await descricaoLoc.innerText()).trim();
+          const descricao = await extrairDescricaoDaPaginaVaga(page);
           if (!descricao) {
-            console.warn(`  ! [${linkedinId}] Descrição vazia, ignorando.`);
+            console.warn(`  ! [${linkedinId}] Descrição vazia em ${urlCanonica}, ignorando.`);
             continue;
           }
 
+          const tituloPagina = await obterTextoPrimeiroSeletor(page, [
+            "main h1",
+            ".job-details-jobs-unified-top-card__job-title",
+            ".jobs-unified-top-card__job-title",
+            "h1",
+          ]);
+          const tituloDoc = (await page.title().catch(() => ""))
+            .replace(/\s*\|\s*LinkedIn.*$/i, "")
+            .trim();
+
+          const titulo =
+            tituloPagina || tituloCard || tituloDoc || "Título não identificado";
+
+          const empresa = await extrairEmpresaDaPaginaVaga(page);
           const easyApply = await detectarEasyApply(page);
 
           const inserida = inserirVaga({
@@ -298,19 +507,13 @@ async function coletarVagas(): Promise<void> {
             );
           }
 
-          // Pausa curta entre cliques para manter navegação natural
           await page.waitForTimeout(900 + Math.floor(Math.random() * 700));
-        } catch (errCard) {
+        } catch (errVaga) {
           console.warn(
             `  ! Erro ao capturar detalhes da vaga ${linkedinId}:`,
-            errCard instanceof Error ? errCard.message : errCard
+            errVaga instanceof Error ? errVaga.message : errVaga
           );
         }
-      }
-
-      if (novosIdsNaPagina === 0) {
-        console.log("Nenhuma vaga inédita encontrada nesta página. Encerrando busca.");
-        break;
       }
     }
   } finally {
