@@ -10,6 +10,9 @@ async function realizarLoginPersistente(): Promise<void> {
 
   const context = await chromium.launchPersistentContext(BROWSER_DATA_DIR, {
     headless: false,
+    locale: "pt-BR",
+    timezoneId: "America/Sao_Paulo",
+    args: ["--disable-dev-shm-usage", "--lang=pt-BR"],
     viewport: { width: 1280, height: 800 },
   });
 

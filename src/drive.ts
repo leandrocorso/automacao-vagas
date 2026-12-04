@@ -181,6 +181,7 @@ function obterMimeType(nomeArquivo: string): string {
   const ext = path.extname(nomeArquivo).toLowerCase();
   if (ext === ".pdf") return "application/pdf";
   if (ext === ".md") return "text/markdown; charset=utf-8";
+  if (ext === ".png") return "image/png";
   return "application/octet-stream";
 }
 
@@ -276,5 +277,131 @@ export async function enviarPacoteVagaParaDrive(
     pastaUrl,
     caminhoLogico: `Meu Drive -> ${todosSegmentos.join(" -> ")}`,
     arquivosEnviados,
+  };
+}
+
+export interface ResultadoScreenshotErroDrive {
+  contador: number;
+  nomeArquivo: string;
+  pastaUrl: string;
+  caminhoLogico: string;
+}
+
+export async function enviarScreenshotErroParaDrive(
+  nomeEmpresa: string,
+  caminhoPngLocal: string
+): Promise<ResultadoScreenshotErroDrive> {
+  const drive = obterClienteDriveAutenticado();
+
+  const segmentosBase = DRIVE_BASE_PATH.split("/")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const pastaEmpresa = sanitizarNomePastaDrive(nomeEmpresa);
+  const todosSegmentos = [...segmentosBase, pastaEmpresa];
+
+  const { id: pastaId, webViewLink: pastaUrl } = await garantirHierarquiaPastas(
+    drive,
+    todosSegmentos
+  );
+
+  // Descobre o próximo contador disponível: erro_0.png, erro_1.png, ...
+  const listagem = await drive.files.list({
+    q: `'${pastaId}' in parents and name contains 'erro_' and trashed = false`,
+    fields: "files(id, name)",
+    pageSize: 200,
+  });
+
+  let maiorIndice = -1;
+  for (const arq of listagem.data.files ?? []) {
+    const match = (arq.name ?? "").match(/^erro_(\d+)\.png$/i);
+    if (match?.[1]) {
+      const num = Number.parseInt(match[1], 10);
+      if (Number.isInteger(num) && num > maiorIndice) {
+        maiorIndice = num;
+      }
+    }
+  }
+
+  const contador = maiorIndice + 1;
+  const nomeArquivo = `erro_${contador}.png`;
+
+  await drive.files.create({
+    requestBody: {
+      name: nomeArquivo,
+      parents: [pastaId],
+    },
+    media: {
+      mimeType: "image/png",
+      body: fs.createReadStream(caminhoPngLocal),
+    },
+    fields: "id, name",
+  });
+
+  return {
+    contador,
+    nomeArquivo,
+    pastaUrl,
+    caminhoLogico: `Meu Drive -> ${todosSegmentos.join(" -> ")} -> ${nomeArquivo}`,
+  };
+}
+
+export async function baixarCurriculoDaVagaDoDrive(
+  nomeEmpresa: string,
+  caminhoDestinoLocal: string
+): Promise<{ baixadoDoDrive: boolean; nomeArquivoDrive: string; pastaUrl: string }> {
+  const drive = obterClienteDriveAutenticado();
+
+  const segmentosBase = DRIVE_BASE_PATH.split("/")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const pastaEmpresa = sanitizarNomePastaDrive(nomeEmpresa);
+  const todosSegmentos = [...segmentosBase, pastaEmpresa];
+
+  const { id: pastaId, webViewLink: pastaUrl } = await garantirHierarquiaPastas(
+    drive,
+    todosSegmentos
+  );
+
+  const listagem = await drive.files.list({
+    q: `'${pastaId}' in parents and trashed = false`,
+    fields: "files(id, name, modifiedTime)",
+    orderBy: "modifiedTime desc",
+    pageSize: 100,
+  });
+
+  const arquivos = listagem.data.files ?? [];
+  const arqCurriculo = arquivos.find((f) => {
+    const semAcento = removerAcentos(f.name ?? "").toLowerCase();
+    return semAcento === "curriculo.pdf";
+  });
+
+  if (!arqCurriculo?.id) {
+    throw new Error(
+      `Arquivo "curriculo.pdf" não encontrado no Google Drive em: Meu Drive -> ${todosSegmentos.join(
+        " -> "
+      )}`
+    );
+  }
+
+  fs.mkdirSync(path.dirname(caminhoDestinoLocal), { recursive: true });
+
+  const resDownload = await drive.files.get(
+    { fileId: arqCurriculo.id, alt: "media" },
+    { responseType: "stream" }
+  );
+
+  await new Promise<void>((resolve, reject) => {
+    const dest = fs.createWriteStream(caminhoDestinoLocal);
+    resDownload.data
+      .on("error", (err) => reject(err))
+      .pipe(dest)
+      .on("error", (err) => reject(err))
+      .on("finish", () => resolve());
+  });
+
+  return {
+    baixadoDoDrive: true,
+    nomeArquivoDrive: arqCurriculo.name ?? "curriculo.pdf",
+    pastaUrl,
   };
 }

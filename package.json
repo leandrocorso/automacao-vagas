@@ -9,6 +9,7 @@
     "analisar": "tsx src/analisar.ts",
     "email": "tsx src/email.ts",
     "gerar": "tsx src/gerarMateriais.ts",
+    "aplicar": "tsx src/aplicar.ts",
     "drive-login": "tsx src/driveLogin.ts",
     "typecheck": "tsc --noEmit"
   },

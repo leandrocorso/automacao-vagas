@@ -21,14 +21,30 @@ db.exec(`
     status TEXT NOT NULL DEFAULT 'COLETADA',
     email_triagem_enviado INTEGER NOT NULL DEFAULT 0,
     drive_url TEXT,
+    erro_msg TEXT,
+    aplicada_em TEXT,
+    email_relatorio_enviado INTEGER NOT NULL DEFAULT 0,
     criado_em TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
   );
 `);
 
 const colunasExistentes = db
   .pragma("table_info(vagas)") as Array<{ name: string }>;
-if (!colunasExistentes.some((col) => col.name === "drive_url")) {
+const nomesColunas = new Set(colunasExistentes.map((c) => c.name));
+
+if (!nomesColunas.has("drive_url")) {
   db.exec("ALTER TABLE vagas ADD COLUMN drive_url TEXT;");
+}
+if (!nomesColunas.has("erro_msg")) {
+  db.exec("ALTER TABLE vagas ADD COLUMN erro_msg TEXT;");
+}
+if (!nomesColunas.has("aplicada_em")) {
+  db.exec("ALTER TABLE vagas ADD COLUMN aplicada_em TEXT;");
+}
+if (!nomesColunas.has("email_relatorio_enviado")) {
+  db.exec(
+    "ALTER TABLE vagas ADD COLUMN email_relatorio_enviado INTEGER NOT NULL DEFAULT 0;"
+  );
 }
 
 export type StatusVaga =
@@ -37,6 +53,7 @@ export type StatusVaga =
   | "PRONTA"
   | "ENVIADA"
   | "EXTERNA_MANUAL"
+  | "ENCERRADA"
   | "ERRO";
 
 export interface VagaRow {
@@ -52,6 +69,9 @@ export interface VagaRow {
   status: StatusVaga;
   email_triagem_enviado: number;
   drive_url: string | null;
+  erro_msg: string | null;
+  aplicada_em: string | null;
+  email_relatorio_enviado: number;
   criado_em: string;
 }
 
@@ -126,6 +146,17 @@ const stmtAtualizarStatus = db.prepare<[StatusVaga, number]>(
 const stmtSalvarDriveUrl = db.prepare<[string, number]>(
   "UPDATE vagas SET drive_url = ? WHERE id = ?"
 );
+
+const stmtRegistrarAplicacao = db.prepare<
+  [StatusVaga, string | null, number]
+>(`
+  UPDATE vagas
+  SET status = ?,
+      erro_msg = ?,
+      aplicada_em = datetime('now', 'localtime'),
+      email_relatorio_enviado = 0
+  WHERE id = ?
+`);
 
 const stmtListarAnalisadas = db.prepare<[], VagaRow>(
   "SELECT * FROM vagas WHERE nota IS NOT NULL ORDER BY nota DESC, id ASC"
@@ -203,6 +234,14 @@ export function atualizarStatusVaga(id: number, status: StatusVaga): void {
 
 export function salvarDriveUrlVaga(id: number, driveUrl: string): void {
   stmtSalvarDriveUrl.run(driveUrl, id);
+}
+
+export function registrarResultadoAplicacao(
+  id: number,
+  status: "ENVIADA" | "EXTERNA_MANUAL" | "ENCERRADA" | "ERRO",
+  erroMsg: string | null = null
+): void {
+  stmtRegistrarAplicacao.run(status, erroMsg, id);
 }
 
 export function listarVagasAnalisadas(): VagaRow[] {

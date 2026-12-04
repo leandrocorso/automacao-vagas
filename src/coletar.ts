@@ -361,7 +361,9 @@ async function coletarVagas(): Promise<void> {
 
   const context = await chromium.launchPersistentContext(BROWSER_DATA_DIR, {
     headless: false,
-    args: ["--disable-dev-shm-usage"],
+    locale: "pt-BR",
+    timezoneId: "America/Sao_Paulo",
+    args: ["--disable-dev-shm-usage", "--lang=pt-BR"],
     slowMo: 100,
     viewport: { width: 1366, height: 850 },
   });
@@ -468,6 +470,19 @@ async function coletarVagas(): Promise<void> {
         try {
           await page.goto(urlCanonica, { waitUntil: "domcontentloaded" });
           await page.waitForTimeout(1200);
+
+          const encerradaLoc = page
+            .locator("main")
+            .getByText(
+              /não aceita mais candidaturas|no longer accepting applications|candidaturas encerradas/i
+            )
+            .first();
+          if (await encerradaLoc.isVisible().catch(() => false)) {
+            console.log(
+              `  - [${linkedinId}] Vaga encerrada ("Não aceita mais candidaturas"), ignorando.`
+            );
+            continue;
+          }
 
           const descricao = await extrairDescricaoDaPaginaVaga(page);
           if (!descricao) {
